@@ -1,0 +1,391 @@
+```{r}
+###  TSP + Symulowane Wyżarzanie (SA)
+
+
+### ==== 1. Wczytanie danych TSP z pliku ==== ###
+csv_file <- "Dane_TSP_127.csv"  # nazwa pliku z macierzą odległości
+
+raw <- read.csv(csv_file, sep = ";", header = TRUE, stringsAsFactors = FALSE)  # wczytanie pliku CSV
+
+city_names <- raw[[1]]  # pierwszy wiersz to nazwy miast
+
+# macierz odległości (zamiana przecinka na kropkę)
+dist_matrix <- as.matrix(raw[, -1])  # usuwamy kolumnę nazw i zamieniamy na macierz
+dist_matrix <- apply(dist_matrix, 2, function(x) gsub(",", ".", x))  # zamiana przecinków na kropki
+mode(dist_matrix) <- "numeric"  # rzutowanie macierzy na liczby
+rownames(dist_matrix) <- city_names  # nadanie nazw wierszom
+colnames(dist_matrix) <- city_names  # nadanie nazw kolumnom
+
+# sanity checks
+dist_matrix[is.na(dist_matrix)] <- 0  # ewentualne NA zmieniamy na 0
+n <- nrow(dist_matrix)  # liczba miast
+if (n != ncol(dist_matrix)) stop("Macierz nie jest kwadratowa!")  # sprawdzamy poprawność macierzy
+
+
+
+### ==== 2. Funkcja licząca długość trasy ==== ###
+route_length <- function(route, D) {  # route = kolejność odwiedzania miast, D = macierz odległości
+  n <- length(route)  # liczba miast w trasie
+  total <- 0  # zmienna sumująca całkowitą długość
+
+  for (i in 1:(n-1)) {  # przejście po kolejnych miastach
+    total <- total + D[route[i], route[i+1]]  # dodanie długości odcinka
+  }
+
+  total <- total + D[route[n], route[1]]  # zamknięcie cyklu (powrót do startu)
+  return(total)  # zwracamy długość trasy
+}
+
+
+### ==== 3. Operatory sąsiedztwa ==== ###
+
+# 2-opt: odwrócenie fragmentu podtrasy
+neighbor_2opt <- function(route) {
+  n <- length(route)  # liczba miast
+  i <- sample(1:(n-1), 1)  # losujemy początek odwracanego fragmentu
+  j <- sample((i+1):n, 1)  # losujemy koniec odwracanego fragmentu
+  new_route <- route  # kopiujemy trasę
+  new_route[i:j] <- rev(route[i:j])  # odwrócenie porządku podtrasy
+  return(new_route)
+}
+
+# swap: zamiana dwóch miast miejscami
+neighbor_swap <- function(route) {
+  n <- length(route)  # liczba miast
+  idx <- sample(1:n, 2, replace = FALSE)  # wybieramy dwa różne indeksy
+  i <- idx[1]; j <- idx[2]
+  new_route <- route
+  new_route[c(i,j)] <- route[c(j,i)]  # zamiana elementów
+  return(new_route)
+}
+
+# insert / relocate: wyjęcie jednego miasta i wstawienie w innym miejscu
+neighbor_insert <- function(route) {
+  n <- length(route)
+  i <- sample(1:n, 1)  # wybieramy miasto do przesunięcia
+  j <- sample(setdiff(1:n, i), 1)  # wybieramy nową pozycję
+  city <- route[i]  # zapamiętujemy miasto
+  tmp <- route[-i]  # usuwamy je z trasy
+  new_route <- append(tmp, city, after = j-1)  # wstawiamy w nowym miejscu
+  return(new_route)
+}
+
+# generator sąsiadów sterowany strategią
+generate_neighbor <- function(route, move_strategy = "mixed") {
+  if (move_strategy == "2opt") {
+    return(neighbor_2opt(route))
+  } else if (move_strategy == "swap") {
+    return(neighbor_swap(route))
+  } else if (move_strategy == "insert") {
+    return(neighbor_insert(route))
+  } else if (move_strategy == "mixed") {  # losowy wybór ruchu
+    which_move <- sample(1:3, 1)
+    if (which_move == 1) return(neighbor_2opt(route))
+    if (which_move == 2) return(neighbor_swap(route))
+    if (which_move == 3) return(neighbor_insert(route))
+  } else {
+    stop("nieznana strategia ruchu")  # zabezpieczenie
+  }
+}
+
+
+### ==== 4. Symulowane wyżarzanie (SA) ==== ###
+simulated_annealing_tsp <- function(
+    D,
+    temp0 = 1000,  # temperatura początkowa
+    alpha = 0.9995,  # współczynnik chłodzenia
+    max_iter = 100000,  # maksymalna liczba iteracji
+    init_route = NULL,  # opcjonalna trasa startowa
+    trace_every = 100,  # zapis historii co ile iteracji
+    no_improve_limit = Inf,  # limit stagnacji
+    move_strategy = "mixed"  # strategia sąsiedztwa
+) {
+  n <- nrow(D)  # liczba miast
+  if (is.null(init_route)) {
+    current_route <- sample(1:n)  # losowa trasa startowa
+  } else {
+    current_route <- init_route  # użyj podanej
+  }
+
+  current_cost <- route_length(current_route, D)  # koszt trasy początkowej
+  best_route <- current_route  # najlepsza trasa dotąd
+  best_cost  <- current_cost  # koszt najlepszej trasy
+
+  T <- temp0  # aktualna temperatura
+  history_iters <- integer(0)  # zapisywana historia iteracji
+  history_costs <- numeric(0)  # historia najlepszych kosztów
+
+  iters_since_improve <- 0  # licznik iteracji bez poprawy
+
+  for (iter in 1:max_iter) {  # główna pętla SA
+    cand_route <- generate_neighbor(current_route, move_strategy = move_strategy)  # kandydat
+    cand_cost  <- route_length(cand_route, D)  # koszt kandydata
+
+    delta <- cand_cost - current_cost  # różnica jakości
+
+    if (delta <= 0 || runif(1) < exp(-delta / T)) {  # warunek akceptacji
+      current_route <- cand_route
+      current_cost  <- cand_cost
+
+      if (current_cost < best_cost) {  # aktualizacja najlepszego rozwiązania
+        best_route <- current_route
+        best_cost  <- current_cost
+        iters_since_improve <- 0
+      } else {
+        iters_since_improve <- iters_since_improve + 1
+      }
+    } else {
+      iters_since_improve <- iters_since_improve + 1
+    }
+
+    T <- T * alpha  # chłodzenie temperatury
+
+    if (iter %% trace_every == 0) {  # zapisujemy historię
+      history_iters <- c(history_iters, iter)
+      history_costs <- c(history_costs, best_cost)
+    }
+
+    if (T < 1e-12) break  # bardzo niska temperatura → stop
+    if (iters_since_improve >= no_improve_limit) break  # stagnacja → stop
+  }
+
+  return(list(
+    best_route       = best_route,
+    best_cost        = best_cost,
+    history_iters    = history_iters,
+    history_costs    = history_costs,
+    final_temp       = T,
+    iterations       = iter,
+    iters_no_improve = iters_since_improve
+  ))
+}
+### ==== 5. Funkcja do testowania wpływu jednego parametru (z czasem) ==== ###
+run_param_sweep <- function(
+    D,
+    param_name,
+    param_values,
+    base_temp0         = 2000,      # domyślna temperatura początkowa
+    base_alpha         = 0.9997,    # domyślny współczynnik chłodzenia
+    base_max_iter      = 200000,    # domyślna maks. liczba iteracji
+    base_no_improve    = Inf,       # domyślny limit stagnacji
+    base_move_strategy = "mixed",   # domyślna strategia sąsiedztwa
+    reps_per_setting   = 5,         # ile razy uruchomić SA dla danej wartości parametru
+    trace_every        = 200        # co ile iteracji zapisywać historię
+) {
+  results <- data.frame()  # pusta tabela wyników
+
+  for (val in param_values) {  # przechodzimy po wartościach badanego parametru
+    for (r in 1:reps_per_setting) {  # wielokrotne powtórzenia
+
+      # ustawiamy parametry — tylko badany się zmienia
+      temp0_use         <- if (param_name == "temp0") val else base_temp0
+      alpha_use         <- if (param_name == "alpha") val else base_alpha
+      max_iter_use      <- if (param_name == "max_iter") val else base_max_iter
+      no_improve_use    <- if (param_name == "no_improve_limit") val else base_no_improve
+      move_strategy_use <- if (param_name == "move_strategy") val else base_move_strategy
+
+      t0 <- proc.time()[["elapsed"]]  # czas start SA
+      sa_res <- simulated_annealing_tsp(
+        D                = D,
+        temp0            = temp0_use,
+        alpha            = alpha_use,
+        max_iter         = max_iter_use,
+        no_improve_limit = no_improve_use,
+        move_strategy    = move_strategy_use,
+        trace_every      = trace_every
+      )
+      t1 <- proc.time()[["elapsed"]]  # czas stop SA
+      runtime_sec <- t1 - t0          # czas wykonania
+
+      # dopisujemy rezultaty do tabeli
+      results <- rbind(results, data.frame(
+        param_name           = param_name,
+        param_value          = as.character(val),
+        rep                  = r,
+        best_cost            = sa_res$best_cost,
+        iterations_performed = sa_res$iterations,
+        runtime_sec          = runtime_sec
+      ))
+    }
+  }
+
+  return(results)  # zwracamy wszystkie wyniki eksperymentu
+}
+
+
+### ==== 6. Uruchomienie eksperymentów dla 5 parametrów ==== ###
+set.seed(123)  # ustawiamy ziarno losowe dla powtarzalności wyników
+
+# 1. wpływ temperatury początkowej
+sweep_temp0 <- run_param_sweep(
+  D = dist_matrix,
+  param_name = "temp0",
+  param_values = c(500, 1000, 2000, 5000),
+  reps_per_setting = 5
+)
+
+# 2. wpływ współczynnika chłodzenia
+sweep_alpha <- run_param_sweep(
+  D = dist_matrix,
+  param_name = "alpha",
+  param_values = c(0.9990, 0.9995, 0.9997, 0.9999),
+  reps_per_setting = 5
+)
+
+# 3. wpływ limitu iteracji
+sweep_maxiter <- run_param_sweep(
+  D = dist_matrix,
+  param_name = "max_iter",
+  param_values = c(20000, 50000, 100000, 200000),
+  reps_per_setting = 5
+)
+
+# 4. wpływ limitu stagnacji (bez poprawy)
+sweep_stall <- run_param_sweep(
+  D = dist_matrix,
+  param_name = "no_improve_limit",
+  param_values = c(1000, 5000, 10000, 20000),
+  reps_per_setting = 5
+)
+
+# 5. wpływ wyboru operatora sąsiedztwa
+sweep_moves <- run_param_sweep(
+  D = dist_matrix,
+  param_name = "move_strategy",
+  param_values = c("2opt", "swap", "insert", "mixed"),
+  reps_per_setting = 5
+)
+
+
+### ==== 7. Podsumowanie statystyczne wyników ==== ###
+summarize_param <- function(df) {
+  groups <- split(df, df$param_value)  # grupujemy wyniki według wartości parametru
+  param_values <- names(groups)
+
+  mean_best  <- sapply(groups, function(g) mean(g$best_cost))        # średnia jakości
+  min_best   <- sapply(groups, function(g) min(g$best_cost))         # najlepszy wynik
+  sd_best    <- sapply(groups, function(g) if (nrow(g) > 1) sd(g$best_cost) else NA_real_)  # odchylenie std
+  mean_iter  <- sapply(groups, function(g) mean(g$iterations_performed))  # średnia liczby iteracji
+  mean_time  <- sapply(groups, function(g) mean(g$runtime_sec))      # średni czas
+  sum_time   <- sapply(groups, function(g) sum(g$runtime_sec))       # sumaryczny czas
+
+  out <- data.frame(
+    param_value       = param_values,
+    min_best_cost     = as.numeric(min_best),
+    mean_best_cost    = as.numeric(mean_best),
+    sd_best_cost      = as.numeric(sd_best),
+    mean_iters        = as.numeric(mean_iter),
+    mean_runtime_sec  = as.numeric(mean_time),
+    total_runtime_sec = as.numeric(sum_time),
+    row.names = NULL
+  )
+
+  # sortowanie wartości parametru logicznie rosnąco
+  suppressWarnings({ as_num <- as.numeric(out$param_value) })
+  if (any(!is.na(as_num))) {
+    ord <- order(as_num, na.last = TRUE)
+  } else {
+    ord <- order(out$param_value)
+  }
+  out[ord, , drop = FALSE]
+}
+
+# tworzymy podsumowania dla każdego eksperymentu
+summary_temp0   <- summarize_param(sweep_temp0)
+summary_alpha   <- summarize_param(sweep_alpha)
+summary_maxiter <- summarize_param(sweep_maxiter)
+summary_stall   <- summarize_param(sweep_stall)
+summary_moves   <- summarize_param(sweep_moves)
+
+cat("\n=== PODSUMOWANIA (base R) ===\n")  # nagłówek dla czytelności
+
+print_section <- function(title, df) {  # funkcja drukująca wyniki sekcyjnie
+  cat("\nParametr:", title, "\n")
+  print(df, row.names = FALSE)
+}
+print_section("temp0",            summary_temp0)
+print_section("alpha",            summary_alpha)
+print_section("max_iter",         summary_maxiter)
+print_section("no_improve_limit", summary_stall)
+print_section("move_strategy",    summary_moves)
+
+
+### ==== 8. Wizualizacja konwergencji dla jednej próby ==== ###
+set.seed(42)  # powtarzalność
+t0 <- proc.time()[["elapsed"]]  # start czasu
+example_run <- simulated_annealing_tsp(
+  D                = dist_matrix,
+  temp0            = 2000,
+  alpha            = 0.9997,
+  max_iter         = 200000,
+  no_improve_limit = Inf,
+  move_strategy    = "mixed",
+  trace_every      = 200
+)
+t1 <- proc.time()[["elapsed"]]  # stop czasu
+example_runtime_sec <- t1 - t0  # czas wykonania tej symulacji
+
+# wykres spadku kosztu najlepszej trasy w czasie
+plot(example_run$history_iters,
+     example_run$history_costs,
+     type = "l",
+     xlab = "Iteracja",
+     ylab = "Najlepsza długość trasy",
+     main = "Konwergencja SA dla TSP")
+
+cat("\nNajlepszy koszt (example_run): ", example_run$best_cost,
+    "  |  czas [s]: ", round(example_runtime_sec, 3), "\n")
+
+
+### ==== 9. Wizualizacja najlepszej trasy (rzut MDS) ==== ###
+mds <- cmdscale(as.dist(dist_matrix), k = 2)  # rzut na płaszczyznę
+coords <- as.data.frame(mds)  # zapis w ramce danych
+colnames(coords) <- c("X","Y")
+coords$city <- city_names
+
+best_route_indices <- example_run$best_route  # indeksy miast na trasie
+best_cities <- city_names[best_route_indices]  # nazwy miast w kolejności odwiedzania
+
+path_index <- c(best_route_indices, best_route_indices[1])  # domknięcie pętli trasy
+path_x <- coords$X[path_index]
+path_y <- coords$Y[path_index]
+
+# wykres punktów + trasy między nimi
+plot(coords$X, coords$Y,
+     pch = 19,
+     xaxt = "n", yaxt = "n",
+     main = "Przybliżona wizualizacja najlepszej trasy (MDS)",
+     xlab = "", ylab = "")
+text(coords$X, coords$Y,
+     labels = coords$city,
+     pos = 3, cex = 0.8)
+lines(path_x, path_y,
+      lwd = 2, col = "red")
+
+cat("Trasa (kolejno odwiedzane miasta):\n") 
+print(best_cities)
+
+
+### ==== 10. Zapis najlepszej trasy i podsumowania do CSV ==== ###
+out_df <- data.frame(
+  position = 1:length(best_route_indices),  # kolejność odwiedzania
+  city = best_cities,                       # nazwa miasta
+  next_city = c(best_cities[-1], best_cities[1]),  # kolejne miasto (domknięcie cyklu)
+  segment_length = mapply(function(a, b) dist_matrix[a, b],
+                          best_route_indices,
+                          c(best_route_indices[-1], best_route_indices[1]))
+)
+
+summary_df <- data.frame(
+  best_cost = example_run$best_cost,
+  iterations = example_run$iterations,
+  runtime_sec = example_runtime_sec
+)
+
+write.csv(out_df,     "Dane_TSP_127_trasa.csv",         row.names = FALSE)  # zapis trasy
+write.csv(summary_df, "Dane_TSP_127_podsumowanie.csv",  row.names = FALSE)  # zapis podsumowania
+
+cat("\nZapisano wyniki example_run do 'Dane_TSP_127_trasa.csv' i 'Dane_TSP_127_podsumowanie.csv'\n")
+
+```
+

@@ -1,0 +1,369 @@
+---
+title: "Projekt 2_SA uspr"
+author: "Patrycja Zachara"
+date: "2025-11-15"
+output: html_document
+---
+
+```{r}
+### PFSP + SA + NEH + LOCAL SEARCH
+
+# ---- 0. USTAWIENIA ----
+csv_file <- "Dane_PFSP_50_20.csv"   # <- podaj pełną ścieżkę jeśli trzeba
+set.seed(123)                        # ustaw ziarno losowe dla powtarzalności
+
+# Szybkie ustawienia strojenia
+reps_per_setting   <- 3     # liczba powtórzeń dla każdej wartości parametru (dla szybkości = 3)
+limit_czasu_biegu  <- 8     # twardy limit czasu (sekundy) na pojedynczy bieg SA
+
+# ---- 1. WCZYTANIE DANYCH ----
+if (!file.exists(csv_file)) stop(sprintf("Nie znaleziono pliku: %s", csv_file))  # walidacja ścieżki
+raw <- read.csv(csv_file, sep = ";", header = TRUE, stringsAsFactors = FALSE)    # wczytaj CSV z separatorem ';'
+
+job_names <- trimws(as.character(raw[[1]]))                                      # pierwsza kolumna: nazwy zadań
+P <- as.matrix(apply(raw[, -1, drop = FALSE], 2, function(x) as.numeric(trimws(as.character(x)))))  # czasy operacji
+
+if (anyNA(P)) stop("W danych są nienumeryczne wartości. Sprawdź plik.")          # kontrola poprawności danych
+if (nrow(P) < 2 || ncol(P) < 2) stop("Potrzeba >=2 zadań i >=2 maszyn.")         # minimalne wymiary instancji
+rownames(P) <- job_names                                                          # podpisz wiersze nazwami zadań
+storage.mode(P) <- "integer"  # szybciej przy całkowitych czasach                 # używaj typu całkowitego
+
+# ---- 2. SZYBKI EVALUATOR Cmax ----
+pfsp_makespan <- function(perm, P) {     # funkcja liczy Cmax dla permutacji zadań
+  nm <- ncol(P)                          # liczba maszyn
+  endM <- integer(nm)                    # wektor czasów zakończenia na maszynach
+  for (i in seq_along(perm)) {           # iteracja po zadaniach w kolejności perm
+    pj <- P[perm[i], ]                   # czasy operacji bieżącego zadania
+    e  <- endM[1] + pj[1]                # zakończenie na maszynie 1 = poprzedni + czas operacji
+    endM[1] <- e                         # zapisz zakończenie na M1
+    for (j in 2:nm) {                    # dla kolejnych maszyn
+      a <- endM[j]; b <- e               # a=koniec poprzedniego zadania na Mj, b=koniec tego zadania na M(j-1)
+      if (a < b) a <- b                  # ręczny max(a,b) bez wywołania max() (szybciej)
+      e <- a + pj[j]                     # zakończenie na Mj = max(…) + czas operacji
+      endM[j] <- e                       # zapisz zakończenie na Mj
+    }
+  }
+  endM[nm]                               # zwróć czas zakończenia na ostatniej maszynie (Cmax)
+}
+
+# (opcjonalnie) Pełny evaluator
+pfsp_eval_full <- function(perm, P) {    # wersja pełna: zwraca macierz zakończeń
+  nj <- length(perm); nm <- ncol(P)      # nj=liczba zadań, nm=liczba maszyn
+  C <- matrix(0L, nrow = nj, ncol = nm)  # macierz czasów zakończeń
+  for (i in 1:nj) {                      # po zadaniach
+    job <- perm[i]                        # indeks zadania
+    for (j in 1:nm) {                    # po maszynach
+      if (i == 1 && j == 1)        C[i, j] <- P[job, j]                                             # pierwszy element
+      else if (i == 1)             C[i, j] <- C[i, j-1] + P[job, j]                                 # pierwszy wiersz
+      else if (j == 1)             C[i, j] <- C[i-1, j] + P[job, j]                                 # pierwsza kolumna
+      else                         C[i, j] <- (if (C[i-1, j] > C[i, j-1]) C[i-1, j] else C[i, j-1]) + P[job, j]  # ogólnie
+    }
+  }
+  list(makespan = C[nj, nm], C = C)      # zwróć Cmax i pełną macierz
+}
+
+# ---- 3. SĄSIEDZTWA (in-place) ----
+neighbor_insert <- function(route) {     # operator INSERT: przenieś element z i do j
+  n <- length(route)                     # długość permutacji
+  i <- sample.int(n, 1)                  # wybierz pozycję źródłową
+  j <- sample.int(n - 1, 1); if (j >= i) j <- j + 1  # losuj docelową ≠ i bez setdiff (szybkie)
+  cand <- route                          # kopia permutacji
+  v <- cand[i]                           # zapamiętaj element
+  if (i < j) {                           # przesuwamy w prawo
+    cand[i:(j-1)] <- cand[(i+1):j]       # przesuń segment o 1 w lewo
+    cand[j] <- v                         # wstaw v na j
+  } else {                               # przesuwamy w lewo
+    cand[(j+1):i] <- cand[j:(i-1)]       # przesuń segment o 1 w prawo
+    cand[j] <- v                         # wstaw v na j
+  }
+  cand                                   # zwróć kandydata
+}
+
+neighbor_swap <- function(route) {       # operator SWAP: zamień dwa losowe miejsca
+  n <- length(route)                     # długość permutacji
+  i <- sample.int(n, 1); j <- sample.int(n, 1)  # wylosuj i, j
+  while (j == i) j <- sample.int(n, 1)  # zapewnij i ≠ j
+  cand <- route                          # kopia permutacji
+  tmp <- cand[i]; cand[i] <- cand[j]; cand[j] <- tmp  # zamiana elementów
+  cand                                   # zwróć kandydata
+}
+
+neighbor_2opt <- function(route) {       # operator 2-OPT: odwróć podciąg [i:j]
+  n <- length(route)                     # długość permutacji
+  i <- sample.int(n-1, 1)                # początek segmentu
+  j <- sample((i+1):n, 1)                # koniec segmentu (j>i)
+  cand <- route                          # kopia permutacji
+  cand[i:j] <- rev(cand[i:j])            # odwróć segment
+  cand                                   # zwróć kandydata
+}
+
+generate_neighbor <- function(route, move_strategy) {  # selekcja operatora wg strategii
+  if (move_strategy == "insert") return(neighbor_insert(route))  # tylko insert
+  if (move_strategy == "swap")   return(neighbor_swap(route))    # tylko swap
+  if (move_strategy == "2opt")   return(neighbor_2opt(route))    # tylko 2opt
+  # mixed                                                           # miks: losuj 1 z 3
+  k <- sample.int(3, 1)
+  if (k == 1) return(neighbor_insert(route))
+  if (k == 2) return(neighbor_swap(route))
+  neighbor_2opt(route)                                            # domyślnie 2opt
+}
+
+# ---- 4a. HEURYSTYKA NEH (lepszy start dla PFSP) ----
+neh_pfsp <- function(P) {
+  nj <- nrow(P); nm <- ncol(P)
+  # 1. Oblicz łączny czas każdego zadania
+  job_sums <- rowSums(P)
+  jobs_order <- order(job_sums, decreasing = TRUE)   # malejąco po sumie czasów
+  
+  # 2. Buduj permutację przez wstawianie „w najlepsze miejsce”
+  seq <- jobs_order[1]
+  if (nj == 1) return(seq)
+  
+  for (k in 2:nj) {
+    j <- jobs_order[k]
+    best_pos <- 1
+    best_cost <- Inf
+    
+    # sprawdź wszystkie pozycje wstawienia od 1 do k
+    for (pos in 1:k) {
+      cand_seq <- append(seq, j, after = pos - 1)
+      cmax <- pfsp_makespan(cand_seq, P)
+      if (cmax < best_cost) {
+        best_cost <- cmax
+        best_pos <- pos
+      }
+    }
+    seq <- append(seq, j, after = best_pos - 1)
+  }
+  seq
+}
+
+# ---- 4b. SYMULOWANE WYŻARZANIE (z opcją NEH jako start) ----
+simulated_annealing_pfsp <- function(   # główna procedura SA dla PFSP
+  P,                                    # macierz czasów (zadania × maszyny)
+  temp0 = 1200,                         # temperatura początkowa
+  alpha = 0.9994,                       # współczynnik chłodzenia
+  max_iter = 20000,                     # maksymalna liczba iteracji
+  init_perm = NULL,                     # permutacja startowa (NULL = losowa/NEH)
+  trace_every = 0,                      # co ile iteracji zapisywać historię (0 = bez historii)
+  no_improve_limit = 2000,              # limit stagnacji (przerwij, jeśli brak poprawy)
+  move_strategy = "swap",               # strategia sąsiedztwa
+  max_time_sec = Inf,                   # twardy limit czasu na bieg
+  use_neh_start = TRUE                  # czy użyć NEH przy braku init_perm
+) {
+  # inicjalizacja permutacji
+  if (is.null(init_perm)) {
+    if (use_neh_start) {
+      current_route <- neh_pfsp(P)                 # start z NEH
+    } else {
+      current_route <- sample.int(nrow(P))         # start losowy
+    }
+  } else {
+    current_route <- init_perm                     # zadana z zewnątrz
+  }
+  
+  current_cost  <- pfsp_makespan(current_route, P) # koszt startowy (Cmax)
+  best_route <- current_route; best_cost <- current_cost
+  T <- temp0
+  history_iters <- integer(0); history_costs <- numeric(0)
+  iters_since_improve <- 0L
+  
+  t0 <- proc.time()[["elapsed"]]
+  iter <- 0L
+  repeat {
+    iter <- iter + 1L
+    if (iter > max_iter) break
+    if ((proc.time()[["elapsed"]] - t0) >= max_time_sec) break
+    
+    cand_route <- generate_neighbor(current_route, move_strategy)
+    cand_cost  <- pfsp_makespan(cand_route, P)
+    d <- cand_cost - current_cost
+    
+    if (d <= 0 || runif(1) < exp(-d / T)) {        # reguła akceptacji SA
+      current_route <- cand_route; current_cost <- cand_cost
+      if (current_cost < best_cost) {
+        best_route <- current_route; best_cost <- current_cost; iters_since_improve <- 0L
+      } else {
+        iters_since_improve <- iters_since_improve + 1L
+      }
+    } else {
+      iters_since_improve <- iters_since_improve + 1L
+    }
+    
+    T <- T * alpha                                 # chłodzenie
+    
+    if (trace_every > 0L && iter %% trace_every == 0L) {
+      history_iters <- c(history_iters, iter)
+      history_costs <- c(history_costs, best_cost)
+    }
+    if (T < 1e-12 || iters_since_improve >= no_improve_limit) break
+  }
+  
+  list(
+    best_route     = best_route,
+    best_cost      = best_cost,
+    history_iters  = history_iters,
+    history_costs  = history_costs,
+    iterations     = iter,
+    runtime_sec    = proc.time()[["elapsed"]] - t0
+  )
+}
+
+# ---- 4c. LOCAL SEARCH (intensyfikacja po SA) ----
+local_search_pfsp <- function(route, P, move_strategy = "swap", max_no_improve = 2000) {
+  best_route <- route
+  best_cost  <- pfsp_makespan(best_route, P)
+  no_improve <- 0L
+  
+  while (no_improve < max_no_improve) {
+    cand_route <- generate_neighbor(best_route, move_strategy)
+    cand_cost  <- pfsp_makespan(cand_route, P)
+    if (cand_cost < best_cost) {
+      best_route <- cand_route
+      best_cost  <- cand_cost
+      no_improve <- 0L
+    } else {
+      no_improve <- no_improve + 1L
+    }
+  }
+  list(route = best_route, cost = best_cost)
+}
+
+# ---- 5. SIATKA PARAMETRÓW (5 × 4) — szybkie zakresy ----
+grid_values <- list(                                        # zestaw wartości do testów 1D
+  temp0            = c(800, 1000, 1200, 1500),              # zakres temperatury pocz.
+  alpha            = c(0.9992, 0.9994, 0.9995, 0.9996),     # zakres współczynnika chłodzenia
+  max_iter         = c(10000, 20000, 40000, 80000),         # zakres liczby iteracji
+  no_improve_limit = c(500, 1000, 2000, 5000),              # zakres limitu stagnacji
+  move_strategy    = c("swap", "insert", "2opt", "mixed")   # różne operatory sąsiedztwa
+)
+
+# Bazowe (używane, gdy nie badamy danego parametru)
+base_cfg <- list(                                           # konfiguracja bazowa
+  temp0 = 1200,                                             # domyślna temp0
+  alpha = 0.9994,                                           # domyślny alpha
+  max_iter = 20000,                                         # domyślny max_iter
+  no_improve_limit = 2000,                                  # domyślny limit stagnacji
+  move_strategy = "swap",                                   # domyślna strategia
+  trace_every = 0                                           # bez historii (szybciej)
+)
+
+# ---- 6. SWEEP JEDNOPARAMETROWY + PODSUMOWANIE ----
+sweep_one_param <- function(P, param_name, values, reps, base_cfg) {  # funkcja strojenia 1 parametru
+  results <- data.frame()                                             # tabela wyników szczegółowych
+  for (val in values) {                                               # iteruj po wartościach parametru
+    for (r in 1:reps) {                                               # powtórzenia dla stabilizacji
+      temp0 <- if (param_name == "temp0") val else base_cfg$temp0                     # ustaw temp0
+      alpha <- if (param_name == "alpha") val else base_cfg$alpha                     # ustaw alpha
+      max_iter <- if (param_name == "max_iter") val else base_cfg$max_iter            # ustaw max_iter
+      no_improve_limit <- if (param_name == "no_improve_limit") val else base_cfg$no_improve_limit  # limit stagnacji
+      move_strategy <- if (param_name == "move_strategy") val else base_cfg$move_strategy          # strategia ruchu
+
+      set.seed(1000 + r)                                                              # ziarno dla powtórzenia r
+      sa <- simulated_annealing_pfsp(                                                 # uruchom SA
+        P, temp0, alpha, max_iter,
+        init_perm = sample.int(nrow(P)),   # losowy start dla różnorodności (NEH tu nie działa, bo podajemy init_perm)
+        trace_every = 0,
+        no_improve_limit = no_improve_limit,
+        move_strategy = move_strategy,
+        max_time_sec = limit_czasu_biegu,
+        use_neh_start = TRUE              # parametr ignorowany, jeśli init_perm != NULL
+      )
+
+      results <- rbind(results, data.frame(                                           # zapisz wynik
+        param_name  = param_name,                                                     # nazwa parametru
+        param_value = as.character(val),                                              # badana wartość (jako tekst)
+        rep         = r,                                                              # numer powtórzenia
+        best_cost   = sa$best_cost,                                                   # najlepszy Cmax
+        iterations  = sa$iterations,                                                  # wykonane iteracje
+        runtime_sec = sa$runtime_sec,                                                 # czas biegu
+        stringsAsFactors = FALSE
+      ))
+    }
+  }
+  groups <- split(results, results$param_value)                                       # pogrupuj po wartości parametru
+  summary <- data.frame(                                                              # zbiorcze statystyki
+    param_value        = names(groups),                                               # etykieta wartości
+    min_best_cost      = sapply(groups, function(g) min(g$best_cost)),                # minimum Cmax
+    mean_best_cost     = sapply(groups, function(g) mean(g$best_cost)),               # średni Cmax
+    sd_best_cost       = sapply(groups, function(g) if (nrow(g) > 1) sd(g$best_cost) else NA_real_), # odchylenie std
+    mean_iters         = sapply(groups, function(g) mean(g$iterations)),              # średnia liczba iteracji
+    mean_runtime_sec   = sapply(groups, function(g) mean(g$runtime_sec)),             # średni czas biegu
+    total_runtime_sec  = sapply(groups, function(g) sum(g$runtime_sec)),              # sumaryczny czas (po powtórzeniach)
+    row.names = NULL, stringsAsFactors = FALSE
+  )
+  summary$param_value <- factor(summary$param_value, levels = as.character(values))   # zachowaj kolejność wartości
+  summary <- summary[order(summary$param_value), ]                                    # posortuj rosnąco
+  list(detail = results, summary = summary)                                           # zwróć szczegóły i podsumowanie
+}
+
+# ---- 7. URUCHOM SWEEPY I WYDRUKUJ ----
+cat("=== PODSUMOWANIA (base R) — SA + opcjonalny NEH (szybkie zakresy) ===\n\n")  # nagłówek sekcji wyników
+
+sweeps <- list(                                                                      # uruchom strojenia 1D dla 5 parametrów
+  temp0            = sweep_one_param(P, "temp0",            grid_values$temp0,            reps_per_setting, base_cfg),
+  alpha            = sweep_one_param(P, "alpha",            grid_values$alpha,            reps_per_setting, base_cfg),
+  max_iter         = sweep_one_param(P, "max_iter",         grid_values$max_iter,         reps_per_setting, base_cfg),
+  no_improve_limit = sweep_one_param(P, "no_improve_limit", grid_values$no_improve_limit, reps_per_setting, base_cfg),
+  move_strategy    = sweep_one_param(P, "move_strategy",    grid_values$move_strategy,    reps_per_setting, base_cfg)
+)
+
+print_summary <- function(title, df) {                                               # pomocnicza funkcja ładnego wydruku
+  cat("Parametr:", title, "\n")                                                      # tytuł parametru
+  df_print <- df                                                                     # kopia ramki
+  num_cols <- sapply(df_print, is.numeric)                                           # które kolumny są numeryczne?
+  df_print[num_cols] <- lapply(df_print[num_cols], function(x) round(x, 3))          # zaokrąglij liczby do 3 miejsc
+  print(df_print, row.names = FALSE)                                                 # wydrukuj bez indeksów
+  cat("\n")                                                                          # odstęp
+}
+
+print_summary("temp0",            sweeps$temp0$summary)            # wydrukuj podsumowanie temp0
+print_summary("alpha",            sweeps$alpha$summary)            # wydrukuj podsumowanie alpha
+print_summary("max_iter",         sweeps$max_iter$summary)         # wydrukuj podsumowanie max_iter
+print_summary("no_improve_limit", sweeps$no_improve_limit$summary) # wydrukuj podsumowanie no_improve_limit
+print_summary("move_strategy",    sweeps$move_strategy$summary)    # wydrukuj podsumowanie move_strategy
+
+# ---- 8. PRZYKŁADOWY BIEG NA „NAJLEPSZYCH” WARTOŚCIACH + LOCAL SEARCH ----
+pick_best_val <- function(sw) as.character(sw$summary$param_value[ which.min(sw$summary$min_best_cost) ])  # wybierz wartość z minimalnym min_best_cost
+best_vals <- list(                                                                    # zbuduj zestaw „najlepszych” wartości
+  temp0            = as.numeric(pick_best_val(sweeps$temp0)),                         # najlepsze temp0
+  alpha            = as.numeric(pick_best_val(sweeps$alpha)),                         # najlepsze alpha
+  max_iter         = as.numeric(pick_best_val(sweeps$max_iter)),                      # najlepsze max_iter
+  no_improve_limit = as.numeric(pick_best_val(sweeps$no_improve_limit)),              # najlepszy limit stagnacji
+  move_strategy    =            pick_best_val(sweeps$move_strategy)                   # najlepsza strategia ruchu
+)
+
+set.seed(4242)                                                                        # ziarno dla przykładowego biegu
+t_start <- proc.time()[["elapsed"]]                                                   # start pomiaru czasu
+example_run <- simulated_annealing_pfsp(                                             # uruchom SA z „najlepszymi” parametrami
+  P,
+  temp0 = best_vals$temp0,
+  alpha = best_vals$alpha,
+  max_iter = best_vals$max_iter,
+  no_improve_limit = best_vals$no_improve_limit,
+  move_strategy = best_vals$move_strategy,
+  trace_every = 0,
+  init_perm = NULL,                 # tutaj skorzystamy z NEH (use_neh_start = TRUE)
+  max_time_sec = limit_czasu_biegu,
+  use_neh_start = TRUE
+)
+t_end <- proc.time()[["elapsed"]]                                                     # koniec pomiaru czasu
+elapsed <- t_end - t_start                                                            # czas trwania biegu
+
+cat(sprintf("SA (z NEH): najlepszy koszt: %s  |  czas [s]: %.2f\n",
+            format(example_run$best_cost, big.mark = " "), elapsed))
+cat("Trasa po SA (kolejność zadań):\n")
+print(job_names[example_run$best_route])
+
+# Local search po SA:
+ls_res <- local_search_pfsp(example_run$best_route, P,
+                            move_strategy = best_vals$move_strategy,
+                            max_no_improve = 1000)
+
+cat(sprintf("SA + Local Search: najlepszy koszt: %s\n",
+            format(ls_res$cost, big.mark = " ")))
+cat("Trasa po SA + LS (kolejność zadań):\n")
+print(job_names[ls_res$route])
+
+```
+
